@@ -1,35 +1,15 @@
-name: Discord Notifications
+name: Discord Releases & Issues
 
 on:
-  push:
-    branches: [ main ]
   issues:
     types: [ opened ]
   release:
-    types: [ published ]
+    types: [ published, created, released, prereleased ]
 
 jobs:
   notify:
     runs-on: ubuntu-latest
     steps:
-      - name: Notify on Push
-        if: github.event_name == 'push'
-        env:
-          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK }}
-        run: |
-          COMMIT_MSG=$(jq -r '.head_commit.message' "$GITHUB_EVENT_PATH")
-          COMMIT_URL=$(jq -r '.head_commit.url' "$GITHUB_EVENT_PATH")
-          AUTHOR=$(jq -r '.head_commit.author.name' "$GITHUB_EVENT_PATH")
-          
-          TEXT=$'🔨 **Новый коммит** от `'"$AUTHOR"$'`:\n'"$COMMIT_MSG"$'\n'"$COMMIT_URL"
-          
-          PAYLOAD=$(jq -n \
-            --arg name "Git Commits" \
-            --arg msg "$TEXT" \
-            '{username: $name, content: $msg}')
-          
-          curl -H "Content-Type: application/json" -d "$PAYLOAD" "$WEBHOOK_URL"
-
       - name: Notify on Issue
         if: github.event_name == 'issues'
         env:
@@ -56,7 +36,7 @@ jobs:
           ROLE_ID: ${{ secrets.ROLE_RELEASE_ID }}
         run: |
           TAG=$(jq -r '.release.tag_name' "$GITHUB_EVENT_PATH")
-          NAME=$(jq -r '.release.name' "$GITHUB_EVENT_PATH")
+          NAME=$(jq -r '.release.name // .release.tag_name' "$GITHUB_EVENT_PATH")
           URL=$(jq -r '.release.html_url' "$GITHUB_EVENT_PATH")
           
           TEXT=$'<@&'"$ROLE_ID"$'> 🚀 **Вышел новый релиз ('"$TAG"$')**: **'"$NAME"$'**\n'"$URL"
