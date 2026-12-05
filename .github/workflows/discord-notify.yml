@@ -12,7 +12,6 @@ jobs:
   notify:
     runs-on: ubuntu-latest
     steps:
-      # 1. Коммиты
       - name: Notify on Push
         if: github.event_name == 'push'
         env:
@@ -31,7 +30,6 @@ jobs:
           
           curl -H "Content-Type: application/json" -d "$PAYLOAD" "$WEBHOOK_URL"
 
-      # 2. Открытие Issue
       - name: Notify on Issue
         if: github.event_name == 'issues'
         env:
@@ -51,7 +49,6 @@ jobs:
           
           curl -H "Content-Type: application/json" -d "$PAYLOAD" "$WEBHOOK_URL"
 
-      # 3. Новый релиз
       - name: Notify on Release
         if: github.event_name == 'release'
         env:

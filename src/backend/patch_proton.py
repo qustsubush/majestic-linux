@@ -7,16 +7,20 @@ from pathlib import Path
 from typing import Callable
 
 try:
+    from backend import paths
     from i18n import t
 except ImportError:
     import sys
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
+    sys.path.insert(0, str(root / "app"))
+    from backend import paths
     from i18n import t
 
 Log = Callable[[str], None]
 
-STEAM = Path.home() / ".local/share/Steam"
+STEAM = paths.STEAM
 COMMON = STEAM / "steamapps/common"
 CUSTOM = STEAM / "compatibilitytools.d"
 SUFFIX = "-MJLX"
@@ -31,16 +35,7 @@ OLD = bytes.fromhex("4c871424" "4153" "48812424ffbfffff" "9d" "48cf")
 NEW = bytes.fromhex("4c89d1" "4c871424" "4153" "80642401bf" "9d" "48cf")
 assert len(OLD) == len(NEW) == 17
 
-# Wine's fill_battery_state() (NtPowerInformation/SystemBatteryState) re-reads
-# /sys/class/power_supply on every GetSystemPowerStatus call - there is no cache.
-# On laptops with a slow embedded controller (MSI and friends) one battery read
-# costs ~110 ms, so anything that polls GetSystemPowerStatus every 2 s (Majestic
-# Multiplayer >= 1.26.1, Chromium's battery sampler) turns it into 2-second
-# micro-freezes of the main thread. The constant below is what Wine compares the
-# power_supply "type" file against; if it never matches, battery entries are
-# skipped while the AC adapter is still detected, and the slow ACPI path is
-# never touched. It is a single byte in the game's Wine copy only.
-BATTERY_OLD = b"\x48\xb8Battery\n\x48\x39"  # movabs "Battery\n"; cmp
+BATTERY_OLD = b"\x48\xb8Battery\n\x48\x39"
 BATTERY_NEW = b"\x48\xb8BatterX\n\x48\x39"
 assert len(BATTERY_OLD) == len(BATTERY_NEW)
 

@@ -8,9 +8,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from backend import paths, procs
+
 Log = Callable[[str], None]
 
-STATE = Path.home() / ".local/state/majesticrplinux"
+STATE = paths.STATE
 MANGOHUD_DIR = STATE / "mangohud"
 DXVK_LOG_DIR = STATE / "dxvk"
 
@@ -31,10 +33,6 @@ SHADER_CACHE_ENV = {
     "__GL_SHADER_DISK_CACHE_SIZE": "10737418240",
 }
 SYNC_ENV = {"ntsync": "WINENTSYNC", "fsync": "WINEFSYNC", "esync": "WINEESYNC"}
-# Prefer the user wrapper by absolute path: the GUI may be started from a
-# desktop session whose PATH does not contain ~/.local/bin, so
-# shutil.which("gamemoderun") would pick /usr/bin/gamemoderun and preload
-# libgamemodeauto.so.0 into the whole Wine tree (32-bit loader noise).
 GAMEMODE_WRAPPER = Path.home() / ".local/bin/gamemoderun"
 MERGE_SEPARATORS = {"WINEDLLOVERRIDES": ";", "WINEDEBUG": ","}
 ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -68,14 +66,13 @@ OPTIONS = (
     Option("fps_limit", "int", "metrics", 0),
     Option("loaddll", "bool", "logs"),
     Option("dxvk_log", "bool", "logs"),
-    Option("winedebug_off", "bool", "logs"),
+    Option("wine_logs", "bool", "logs"),
     Option("sync", "choice", "wine", "auto", ("auto", "ntsync", "fsync", "esync")),
     Option("force_dxvk", "bool", "wine"),
     Option("prime", "bool", "gpu"),
     Option("shader_cache", "bool", "gpu"),
-    Option("gamemode", "bool", "process"),
 )
-GROUPS = ("metrics", "logs", "wine", "gpu", "process")
+GROUPS = ("metrics", "logs", "wine", "gpu")
 
 
 @dataclass
@@ -105,7 +102,7 @@ def resolve(values: dict, extra: str = "") -> Resolved:
     env = out.env
 
     flags = []
-    if values.get("winedebug_off"):
+    if not values.get("wine_logs"):
         flags.append("-all")
     if values.get("loaddll"):
         flags.append("+loaddll")
@@ -131,6 +128,8 @@ def resolve(values: dict, extra: str = "") -> Resolved:
         _ensure(DXVK_LOG_DIR)
         env["DXVK_LOG_LEVEL"] = "info"
         env["DXVK_LOG_PATH"] = str(DXVK_LOG_DIR)
+    else:
+        env["DXVK_LOG_LEVEL"] = "none"
 
     sync = values.get("sync", "auto")
     if sync in SYNC_ENV:
@@ -152,11 +151,9 @@ def resolve(values: dict, extra: str = "") -> Resolved:
         if wrapper.is_file() and os.access(wrapper, os.X_OK):
             out.wrappers.append(str(wrapper))
         else:
-            found = shutil.which("gamemoderun")
-            if found:
-                out.wrappers.append(found)
-            else:
-                out.notes.append("gamemoderun was not found in PATH, gamemode is skipped")
+            out.notes.append(
+                "managed gamemoderun is missing; install GameMode from the Installation page"
+            )
 
     for raw in extra.splitlines():
         line = raw.strip()
@@ -179,38 +176,8 @@ def _read(path: Path) -> bytes | None:
         return None
 
 
-def _environ(pid: int) -> dict[str, str]:
-    raw = _read(Path("/proc") / str(pid) / "environ")
-    result: dict[str, str] = {}
-    if raw is None:
-        return result
-    for item in raw.split(b"\0"):
-        key, sep, value = item.partition(b"=")
-        if sep:
-            result[key.decode(errors="replace")] = value.decode(errors="replace")
-    return result
-
-
 def _game_processes(pfx: Path) -> list[tuple[int, str]]:
-    found: list[tuple[int, str]] = []
-    try:
-        entries = list(Path("/proc").iterdir())
-    except OSError:
-        return found
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        raw = _read(entry / "cmdline")
-        if not raw:
-            continue
-        text = raw.replace(b"\0", b" ").decode(errors="replace").strip()
-        low = text.lower()
-        if not any(m in low for m in GAME_MARKERS) or "--type=" in low:
-            continue
-        if _environ(int(entry.name)).get("WINEPREFIX") != str(pfx):
-            continue
-        found.append((int(entry.name), text))
-    return found[:MAX_GAME_PROCS]
+    return procs.game_processes(pfx, limit=MAX_GAME_PROCS, skip_types=True)
 
 
 def _graphics_modules(pid: int) -> list[str]:
@@ -307,14 +274,14 @@ def _section(log: Log, title: str) -> None:
 
 def _diagnose_game(pfx: Path, log: Log) -> None:
     _section(log, "Game processes")
-    procs = _game_processes(pfx)
-    if not procs:
+    game_procs = _game_processes(pfx)
+    if not game_procs:
         log("no GTA5.exe / PlayGTAV.exe process found in the prefix, start the game first")
         return
-    for pid, cmd in procs:
+    for pid, cmd in game_procs:
         log(f"pid {pid}: {cmd[-100:]}")
         log(f"  {_status_fields(pid)}")
-        env = _environ(pid)
+        env = procs.environ(pid)
         for key in WATCHED_ENV:
             log(f"  {key}={env.get(key, '(unset)')}")
         modules = _graphics_modules(pid)
@@ -375,10 +342,8 @@ def _diagnose_system(env: dict | None, log: Log) -> None:
         swap_used = mem.get("SwapTotal", 0) - mem.get("SwapFree", 0)
         log(f"ram: available {mem.get('MemAvailable', 0) // 1024} MiB of "
             f"{mem.get('MemTotal', 0) // 1024} MiB, swap used {swap_used // 1024} MiB")
-    for tool in ("mangohud", "gamemoderun", "nvidia-smi"):
+    for tool in ("mangohud", "nvidia-smi"):
         log(f"{tool}: {shutil.which(tool) or 'not found'}")
-    if shutil.which("gamemoded"):
-        log(f"gamemode: {_run(['gamemoded', '-s'], env) or '?'}")
 
 
 def diagnose(pfx: Path, log: Log, env: dict | None = None) -> None:

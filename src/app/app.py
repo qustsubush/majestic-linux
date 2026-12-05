@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
 import math
 import os
-import shutil
-import subprocess
 import sys
 from pathlib import Path
+
+SRC_DIR = Path(__file__).resolve().parents[1]
+APP_DIR = Path(__file__).resolve().parent
+RES_DIR = Path(getattr(sys, "_MEIPASS", SRC_DIR))
+sys.path.insert(0, str(SRC_DIR))
+sys.path.insert(0, str(APP_DIR))
+os.environ.setdefault("QT_LOGGING_RULES", "qt.qpa.services.warning=false")
+
+if "--ro-watch" in sys.argv:
+    from backend.patch import watch_russia_online
+
+    watch_russia_online()
+    raise SystemExit(0)
 
 from PySide6.QtCore import (
     QEasingCurve, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl,
@@ -15,25 +26,18 @@ from PySide6.QtGui import (
     QPolygonF,
 )
 from PySide6.QtWidgets import (
-    QAbstractButton, QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QMainWindow, QPlainTextEdit,
-    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
+    QAbstractButton, QApplication, QComboBox, QFileDialog, QFrame,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QPlainTextEdit,
+    QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget,
     QVBoxLayout, QWidget,
 )
 
-SRC_DIR = Path(__file__).resolve().parents[1]
-APP_DIR = Path(__file__).resolve().parent
-RES_DIR = Path(getattr(sys, "_MEIPASS", SRC_DIR))
-sys.path.insert(0, str(SRC_DIR))
-sys.path.insert(0, str(APP_DIR))
-os.environ.setdefault("QT_LOGGING_RULES", "qt.qpa.services.warning=false")
-
 import backend.patch as core
 import i18n
-from backend import debug, logs, patch_proton
+from backend import debug, gamemode, logs, patch_proton, perf
 from i18n import t
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 APP_ID = "majestic-linux"
 DESKTOP_ID = "majesticrplinux"
 GITHUB_URL = "https://github.com/qustsubush/majestic-linux"
@@ -100,6 +104,11 @@ def open_logs():
         QMessageBox.warning(None, "Majestic Linux", str(e))
 
 
+def copy_to_clipboard(text: str, status: QLabel, key: str = "status.log_copied") -> None:
+    QApplication.clipboard().setText(text)
+    status.setText(t(key))
+
+
 def load_debug(s: QSettings) -> tuple[dict, str]:
     values: dict = {}
     for opt in debug.OPTIONS:
@@ -116,14 +125,37 @@ def load_debug(s: QSettings) -> tuple[dict, str]:
 
 def load_config(s: QSettings) -> core.Config:
     values, extra = load_debug(s) if s.value("debug", False, type=bool) else ({}, "")
+    profile = s.value("perf/recommended", False, type=bool)
+    gamemode_on = s.value("gamemode/enabled", False, type=bool)
+    values["gamemode"] = gamemode_on
     cfg = core.Config(
         extra_args=str(s.value("extra_args", DEFAULT_ARGS)),
         proton=str(s.value("proton", "")),
         debug=values,
         debug_extra=extra,
+        profile=profile,
+        gamemode_install=(
+            gamemode_on and s.value("gamemode/install", True, type=bool)
+        ),
     )
     core.use_config(cfg)
     return cfg
+
+
+def toggle_profile(settings: QSettings, enabled: bool) -> str | None:
+    """Apply or revert the recommended profile.
+
+    Returns an error message, or None on success. The caller is responsible
+    for resetting the visible switch on failure.
+    """
+    try:
+        if enabled:
+            perf.apply(settings)
+        else:
+            perf.revert(settings)
+        return None
+    except (perf.PerfError, OSError) as exc:
+        return str(exc)
 
 
 class LangSwitch(QAbstractButton):
@@ -249,28 +281,6 @@ class SettingRow(QFrame):
         self.desc.setText(desc)
 
 
-class SettingRow(QFrame):
-    def __init__(self, widget: QWidget):
-        super().__init__()
-        self.setObjectName("row")
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 10, 0, 10)
-        texts = QVBoxLayout()
-        texts.setSpacing(2)
-        self.title = QLabel()
-        self.desc = QLabel()
-        self.desc.setObjectName("muted")
-        self.desc.setWordWrap(True)
-        texts.addWidget(self.title)
-        texts.addWidget(self.desc)
-        lay.addLayout(texts, 1)
-        lay.addWidget(widget, 0, Qt.AlignVCenter)
-
-    def set_texts(self, title: str, desc: str):
-        self.title.setText(title)
-        self.desc.setText(desc)
-
-
 class ArgsEditor(QWidget):
     def __init__(self, settings: QSettings):
         super().__init__()
@@ -341,7 +351,7 @@ class ProtonPicker(QComboBox):
     def _on_activated(self, index: int):
         value = str(self.itemData(index))
         if value == self.BROWSE:
-            start = str(Path.home() / ".local/share/Steam")
+            start = str(core.STEAM)
             chosen = QFileDialog.getExistingDirectory(self, t("settings.proton.pick"), start)
             if not chosen:
                 self.populate()
@@ -395,6 +405,7 @@ class Worker(QThread):
     line = Signal(str)
     step = Signal(int, str)
     packages = Signal(list, str, str)
+    requirements = Signal(list)
     finished_with = Signal(object)
 
     def __init__(self, job):
@@ -481,8 +492,7 @@ class DebugWindow(QWidget):
             core.stop(force=True)
 
     def copy_log(self):
-        QApplication.clipboard().setText(self.view.toPlainText())
-        self.status.setText(t("status.log_copied"))
+        copy_to_clipboard(self.view.toPlainText(), self.status)
 
     def run_diag(self):
         if self.diag_worker and self.diag_worker.isRunning():
@@ -654,6 +664,7 @@ class InstallPage(QWidget):
         self._running = False
         self._stopping = False
         self._status_key = "install.status.idle"
+        self._install_needed = True
         self._states: list[str] = []
         self._titles: list[str] = []
         self._packages: tuple[list[str], str, str] = ([], "", "")
@@ -676,6 +687,29 @@ class InstallPage(QWidget):
         self.desc.setObjectName("muted")
         self.desc.setWordWrap(True)
         root.addWidget(self.desc)
+
+        self.req_panel = QFrame()
+        self.req_panel.setObjectName("panel")
+        req_lay = QVBoxLayout(self.req_panel)
+        req_lay.setContentsMargins(10, 8, 10, 10)
+        req_lay.setSpacing(6)
+        self.req_title = QLabel()
+        self.req_title.setStyleSheet("font-weight: bold;")
+        self.req_desc = QLabel()
+        self.req_desc.setObjectName("muted")
+        self.req_desc.setWordWrap(True)
+        self.req_text = QPlainTextEdit()
+        self.req_text.setReadOnly(True)
+        self.req_text.setFont(QFont("monospace", 9))
+        self.req_text.setFixedHeight(92)
+        self.req_copy = QPushButton()
+        self.req_copy.clicked.connect(self.copy_requirements)
+        req_lay.addWidget(self.req_title)
+        req_lay.addWidget(self.req_desc)
+        req_lay.addWidget(self.req_text)
+        req_lay.addWidget(self.req_copy, 0, Qt.AlignLeft)
+        self.req_panel.hide()
+        root.addWidget(self.req_panel)
 
         self.steps_box = QVBoxLayout()
         self.steps_box.setSpacing(2)
@@ -729,8 +763,7 @@ class InstallPage(QWidget):
         self.retranslate()
 
     def copy_log(self):
-        QApplication.clipboard().setText(self.log.toPlainText())
-        self.status.setText(t("status.log_copied"))
+        copy_to_clipboard(self.log.toPlainText(), self.status)
         QTimer.singleShot(2000, lambda: self.status.setText(t(self._status_key)))
 
     def retranslate(self):
@@ -738,12 +771,35 @@ class InstallPage(QWidget):
         self.copy_log_btn.setText(t("btn.copy_log"))
         self.logs_btn.setText(t("btn.open_logs"))
         self.desc.setText(t("install.desc"))
+        self.req_title.setText(t("install.req.title"))
+        self.req_desc.setText(t("install.req.desc"))
+        self.req_copy.setText(t("btn.copy"))
         self.cmd_copy.setText(t("btn.copy"))
         self.log.setPlaceholderText(t("log.placeholder"))
         self.action.setText(t("btn.stop" if self._running else "btn.install"))
         self.status.setText(t(self._status_key))
         self._render_packages()
         self.refresh()
+
+    def settings_changed(self, _value=None):
+        self.refresh()
+
+    def _show_requirements(self, commands: list[str]):
+        if not commands:
+            self.req_panel.hide()
+            return
+        self.req_text.setPlainText("\n".join(commands))
+        self.req_panel.show()
+
+    def on_requirements(self, commands: list):
+        self._show_requirements(commands)
+        if commands:
+            self._set_status("install.status.requirements")
+        elif self._running:
+            self._set_status("install.status.running")
+
+    def copy_requirements(self):
+        copy_to_clipboard(self.req_text.toPlainText(), self.status, "status.cmd_copied")
 
     def _set_status(self, key: str):
         self._status_key = key
@@ -754,10 +810,13 @@ class InstallPage(QWidget):
         self.refresh()
 
     def set_locked(self, locked: bool):
-        self.action.setEnabled(not locked and self._needs_install())
+        self.action.setEnabled(not locked and self._install_needed)
 
-    def _needs_install(self) -> bool:
-        return not core.is_installed(load_config(self.settings))
+    @staticmethod
+    def _pending(cfg: core.Config) -> bool:
+        profile_pending = cfg.profile and not perf.profile_ready()
+        gamemode_pending = cfg.gamemode_install and not gamemode.is_configured()
+        return profile_pending or gamemode_pending
 
     def refresh(self):
         if self._running:
@@ -777,9 +836,17 @@ class InstallPage(QWidget):
                 states.append("pending")
         self._states = states
         self._render_steps()
-        complete = core.is_installed(cfg)
-        self.action.setEnabled(not complete)
-        if complete:
+        pending_requirements = [req for req in core.requirements(cfg) if not req.done()]
+        self._show_requirements([req.command for req in pending_requirements])
+        complete = not core.missing_packages(cfg, include_optional=False) and all(
+            state == "done"
+            for state, st in zip(states, items)
+            if not st.optional
+        )
+        pending = self._pending(cfg)
+        self._install_needed = not complete or pending
+        self.action.setEnabled(self._install_needed)
+        if complete and not pending:
             self._set_status("install.status.done")
         elif self._status_key == "install.status.done":
             self._set_status("install.status.idle")
@@ -812,8 +879,7 @@ class InstallPage(QWidget):
         self.panel.show()
 
     def copy_command(self):
-        QApplication.clipboard().setText(self.cmd.text())
-        self.status.setText(t("status.cmd_copied"))
+        copy_to_clipboard(self.cmd.text(), self.status, "status.cmd_copied")
 
     def on_step(self, index: int, state: str):
         if index < len(self._states):
@@ -836,7 +902,8 @@ class InstallPage(QWidget):
         cfg = load_config(self.settings)
 
         def job(w: Worker):
-            core.install(cfg, w.line.emit, w.step.emit, w.packages.emit)
+            core.install(cfg, w.line.emit, w.step.emit, w.packages.emit,
+                         w.requirements.emit)
             return 0
 
         self.log.clear()
@@ -848,6 +915,7 @@ class InstallPage(QWidget):
         self.worker.line.connect(self.bus.push)
         self.worker.step.connect(self.on_step)
         self.worker.packages.connect(self.on_packages)
+        self.worker.requirements.connect(self.on_requirements)
         self.worker.finished_with.connect(self._on_finished)
         self._running = True
         self.action.setText(t("btn.stop"))
@@ -1069,15 +1137,17 @@ class DebugPage(QWidget):
             QMessageBox.warning(self, "Majestic Linux", str(e))
 
     def copy_log(self):
-        QApplication.clipboard().setText(self.log.toPlainText())
-        self.status.setText(t("status.log_copied"))
+        copy_to_clipboard(self.log.toPlainText(), self.status)
 
 
 class AddPage(QWidget):
     debug_toggled = Signal(bool)
+    perf_changed = Signal(bool)
+    gamemode_changed = Signal(bool)
 
     def __init__(self, settings: QSettings):
         super().__init__()
+        self.settings = settings
         self._shortcut_msg: tuple[str, dict] | None = None
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 14, 14, 14)
@@ -1088,10 +1158,21 @@ class AddPage(QWidget):
         root.addSpacing(8)
 
         self.debug_switch = ToggleSwitch(settings.value("debug", False, type=bool))
-        self.debug_switch.toggled.connect(
-            lambda v: (settings.setValue("debug", v), self.debug_toggled.emit(v)))
+        self.debug_switch.toggled.connect(self._on_debug_toggled)
         self.debug_row = SettingRow(self.debug_switch)
         root.addWidget(self.debug_row)
+
+        self.perf_switch = ToggleSwitch(
+            settings.value("perf/recommended", False, type=bool))
+        self.perf_switch.toggled.connect(self._on_perf_toggled)
+        self.perf_row = SettingRow(self.perf_switch)
+        root.addWidget(self.perf_row)
+
+        self.gamemode_switch = ToggleSwitch(
+            settings.value("gamemode/enabled", False, type=bool))
+        self.gamemode_switch.toggled.connect(self._on_gamemode_toggled)
+        self.gamemode_row = SettingRow(self.gamemode_switch)
+        root.addWidget(self.gamemode_row)
 
         self.shortcut_status = QLabel("")
         self.shortcut_status.setObjectName("muted")
@@ -1108,11 +1189,40 @@ class AddPage(QWidget):
     def retranslate(self):
         self.title.setText(t("nav.additional"))
         self.debug_row.set_texts(t("add.debug.title"), t("add.debug.desc"))
+        self.perf_row.set_texts(t("add.perf.title"), t("add.perf.desc"))
+        self.gamemode_row.set_texts(t("add.gm.title"), t("add.gm.desc"))
         self.shortcut_row.set_texts(t("add.shortcut.title"), t("add.shortcut.desc"))
         self.shortcut_btn.setText(t("add.shortcut.btn"))
         if self._shortcut_msg:
             key, kw = self._shortcut_msg
             self.shortcut_status.setText(t(key, **kw))
+
+    def _on_debug_toggled(self, enabled: bool) -> None:
+        self.settings.setValue("debug", enabled)
+        self.debug_toggled.emit(enabled)
+
+    def _on_perf_toggled(self, enabled: bool):
+        error = toggle_profile(self.settings, enabled)
+        if error:
+            self.perf_switch.blockSignals(True)
+            self.perf_switch.setChecked(not enabled)
+            self.perf_switch.blockSignals(False)
+            QMessageBox.warning(self, "Majestic Linux", error)
+            return
+        self.perf_changed.emit(enabled)
+
+    def _on_gamemode_toggled(self, enabled: bool):
+        self.settings.setValue("gamemode/enabled", enabled)
+        if enabled and not self.settings.contains("gamemode/install"):
+            self.settings.setValue("gamemode/install", True)
+        self.settings.sync()
+        self.gamemode_changed.emit(enabled)
+
+    def set_locked(self, locked: bool):
+        self.debug_switch.setEnabled(not locked)
+        self.perf_switch.setEnabled(not locked)
+        self.gamemode_switch.setEnabled(not locked)
+        self.shortcut_btn.setEnabled(not locked)
 
     def _set_shortcut_msg(self, key: str, **kw):
         self._shortcut_msg = (key, kw)
@@ -1168,6 +1278,19 @@ class MainWindow(QMainWindow):
         self.resize(WIN_W, WIN_H)
         core.STATE.mkdir(parents=True, exist_ok=True)
         self.settings = QSettings(str(core.STATE / "config.ini"), QSettings.IniFormat)
+        if not self.settings.contains("gamemode/enabled"):
+            self.settings.setValue(
+                "gamemode/enabled",
+                self.settings.value("dbg/gamemode", False, type=bool),
+            )
+        if not self.settings.contains("gamemode/install"):
+            self.settings.setValue("gamemode/install", True)
+        if self.settings.contains("dbg/winedebug_off") \
+                and not self.settings.contains("dbg/wine_logs"):
+            old = self.settings.value("dbg/winedebug_off", True, type=bool)
+            self.settings.setValue("dbg/wine_logs", not old)
+            self.settings.remove("dbg/winedebug_off")
+        self.settings.sync()
         i18n.set_language(str(self.settings.value("language", i18n.DEFAULT)))
         logs.SessionLog(core.LOGS_DIR).cleanup((core.LEGACY_LOG,))
 
@@ -1214,11 +1337,15 @@ class MainWindow(QMainWindow):
         self.settings_page.proton_changed.connect(self.on_proton_changed)
         self.general.running_changed.connect(self.installer.set_locked)
         self.general.running_changed.connect(self.settings_page.set_locked)
+        self.general.running_changed.connect(self.add_page.set_locked)
         self.installer.running_changed.connect(self.general.set_locked)
         self.installer.running_changed.connect(self.settings_page.set_locked)
+        self.installer.running_changed.connect(self.add_page.set_locked)
         outer.addWidget(self.stack, 1)
 
         self.add_page.debug_toggled.connect(self.set_debug_visible)
+        self.add_page.perf_changed.connect(self.installer.settings_changed)
+        self.add_page.gamemode_changed.connect(self.installer.settings_changed)
         self.set_debug_visible(self.settings.value("debug", False, type=bool))
         self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.nav.setCurrentRow(0)

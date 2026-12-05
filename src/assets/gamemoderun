@@ -1,0 +1,92 @@
+#!/bin/sh
+
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/majesticrplinux"
+LOG="$STATE/gamemode.log"
+mkdir -p "$STATE" 2>/dev/null
+
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >>"$LOG" 2>/dev/null
+}
+
+find_game() {
+    play=""
+    prefix="$HOME/.local/share/Steam/steamapps/compatdata/271590/pfx"
+    for d in /proc/[0-9]*; do
+        [ -r "$d/cmdline" ] || continue
+        cmd=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null) || continue
+        low=$(printf '%s' "$cmd" | tr '[:upper:]' '[:lower:]')
+        case "$low" in
+            *gta5.exe*|*playgtav.exe*) ;;
+            *) continue ;;
+        esac
+        if [ -r "$d/environ" ] && ! tr '\0' '\n' <"$d/environ" 2>/dev/null \
+                | grep -qx "WINEPREFIX=$prefix"; then
+            continue
+        fi
+        case "$low" in
+            *gta5.exe*)
+                echo "${d#/proc/}"
+                return 0
+                ;;
+            *playgtav.exe*)
+                [ -z "$play" ] && play="${d#/proc/}"
+                ;;
+        esac
+    done
+    [ -n "$play" ] && echo "$play"
+}
+
+if [ "${1:-}" = "--detect-test" ]; then
+    find_game
+    exit 0
+fi
+
+log "wrapper start"
+"$@" &
+child=$!
+registered=""
+gmclient=""
+
+cleanup() {
+    if [ -n "$gmclient" ]; then
+        kill "$gmclient" 2>/dev/null || true
+        sleep 0.2
+        kill -9 "$gmclient" 2>/dev/null || true
+        gmclient=""
+    fi
+}
+
+trap 'cleanup; exit 143' TERM INT
+trap cleanup EXIT
+
+while kill -0 "$child" 2>/dev/null || \
+      { [ -n "$registered" ] && kill -0 "$registered" 2>/dev/null; }; do
+    if [ -n "$registered" ] && ! kill -0 "$registered" 2>/dev/null; then
+        log "game exited: pid=$registered"
+        cleanup
+        registered=""
+    fi
+
+    p=$(find_game)
+    if [ -n "$p" ] && [ "$p" != "$registered" ]; then
+        cleanup
+        if command -v gamemoded >/dev/null 2>&1; then
+            gamemoded -r "$p" >/dev/null 2>&1 &
+            gmclient=$!
+            registered=$p
+            log "register: game=$p client=$gmclient"
+            sleep 1
+            log "status: $(gamemoded -s 2>&1)"
+        else
+            log "gamemoded not found; game=$p"
+            registered=$p
+        fi
+    fi
+    sleep 2
+done
+
+cleanup
+wait "$child" 2>/dev/null
+status=$?
+log "wrapper exit: code=$status"
+exit "$status"

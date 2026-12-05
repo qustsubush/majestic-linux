@@ -6,6 +6,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TextIO
 
+from backend import procs
+
 RETENTION_DAYS = 5
 RETENTION_SECONDS = RETENTION_DAYS * 24 * 60 * 60
 
@@ -13,16 +15,12 @@ RETENTION_SECONDS = RETENTION_DAYS * 24 * 60 * 60
 def _open_paths(directory: Path) -> set[str]:
     prefix = str(directory) + os.sep
     found: set[str] = set()
-    me = str(os.getpid())
-    try:
-        procs = list(Path("/proc").iterdir())
-    except OSError:
-        return found
-    for proc in procs:
-        if not proc.name.isdigit() or proc.name == me:
+    me = os.getpid()
+    for pid in procs.iter_pids():
+        if pid == me:
             continue
         try:
-            fds = list(Path(proc, "fd").iterdir())
+            fds = list(Path("/proc", str(pid), "fd").iterdir())
         except OSError:
             continue
         for fd in fds:
@@ -36,7 +34,7 @@ def _open_paths(directory: Path) -> set[str]:
 
 
 def _remove_if_old(path: Path, cutoff: float) -> bool:
-    """Удаляет лог, если он не менялся дольше срока хранения."""
+    """Delete a log if it has not changed for longer than the retention period."""
     try:
         if path.is_file() and path.stat().st_mtime < cutoff:
             path.unlink(missing_ok=True)
@@ -53,10 +51,10 @@ class SessionLog:
         self._fh: TextIO | None = None
 
     def cleanup(self, extra: tuple[Path, ...] = ()) -> None:
-        """Удаляет только логи старше RETENTION_DAYS, остальные сохраняет.
+        """Delete only logs older than RETENTION_DAYS.
 
-        Файлы, которые ещё открыты другим процессом, не трогаются ни при каких
-        условиях, чтобы не оборвать запись активной сессии.
+        Files that are still open by another process are never touched, so an
+        active session is not interrupted.
         """
         self.dir.mkdir(parents=True, exist_ok=True)
         cutoff = time.time() - RETENTION_SECONDS

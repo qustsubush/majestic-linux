@@ -4,11 +4,11 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
 
+from backend import paths
 from i18n import t
 
-STEAM = Path.home() / ".local/share/Steam"
+STEAM = paths.STEAM
 CONFIG_VDF = STEAM / "config/config.vdf"
 BACKUP_VDF = CONFIG_VDF.with_name("config.vdf.mjlx.bak")
 COMPAT_PATH = ("InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping")

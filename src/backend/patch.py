@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -18,34 +19,38 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from backend import debug, patch_proton, steam
+from backend import debug, gamemode, packages, patch_proton, paths, perf, procs, steam
 from i18n import t
 
 Log = Callable[[str], None]
 
-APP_ID = 271590
-STEAM = Path.home() / ".local/share/Steam"
-GTA_DIR = STEAM / "steamapps/common/Grand Theft Auto V"
-COMPAT = STEAM / "steamapps/compatdata" / str(APP_ID)
-PFX = COMPAT / "pfx"
+APP_ID = paths.APP_ID
+STEAM = paths.STEAM
+GTA_DIR = paths.GTA_DIR
+COMPAT = paths.COMPAT
+PFX = paths.PFX
 
 SHORTCUT_NAME = "Majestic RP Linux"
 SHORTCUT_ID = "majesticrplinux"
 
-STATE = Path.home() / ".local/state/majesticrplinux"
+STATE = paths.STATE
 SHIM_SO = STATE / "nolcall.so"
-LOGS_DIR = STATE / "logs"
-LEGACY_LOG = STATE / "launcher.log"
+LOGS_DIR = paths.LOGS_DIR
+LEGACY_LOG = paths.LEGACY_LOG
 UPDATE_STATE = STATE / "applied_update.txt"
 
 STEAM_BAT = PFX / "drive_c/majestic/steam-run.bat"
 OLD_STEAM_BAT = PFX / "drive_c/steam-run.bat"
-LAUNCHER_DATA = PFX / "drive_c/users/steamuser/AppData/Roaming/majestic-launcher"
+LAUNCHER_DATA = paths.LAUNCHER_DATA
 RO_DIR = PFX / "drive_c/Games/MAJESTIC_GTA/Russia Online"
-RO_CONFIG = LAUNCHER_DATA / "Multiplayer/majestic.json"
+RO_CONFIG = paths.RO_CONFIG
 RO_HASHMAP = LAUNCHER_DATA / "hashMap_v3_GAME_RO.json"
 RO_BACKUP = LAUNCHER_DATA / "Multiplayer/backup/GTA5.exe"
 RO_HASH_PREFIX = "ro-game-v1:"
+RO_WATCH_LOG = STATE / "ro-watch.log"
+RO_WATCH_LOCK = STATE / "ro-watch.lock"
+RO_WATCH_POLL = 5
+RO_WATCH_TIMEOUT = 2 * 60 * 60
 EMOJI_TTF = PFX / "drive_c/windows/Fonts/seguiemj.ttf"
 EMOJI_FAMILY = "Segoe UI Emoji"
 WINETRICKS_LOG = PFX / "winetricks.log"
@@ -93,19 +98,13 @@ class Config:
     proton: str = ""
     debug: dict = field(default_factory=dict)
     debug_extra: str = ""
+    profile: bool = False
+    gamemode_install: bool = False
 
 
 _current: subprocess.Popen | None = None
 _cancel = threading.Event()
 _proton_id = ""
-
-PACKAGE_MANAGERS = {
-    "pacman": ("pacman", "-S", "--needed"),
-    "apt": ("apt", "install"),
-    "dnf": ("dnf", "install"),
-    "zypper": ("zypper", "install"),
-    "xbps-install": ("xbps-install", "-S"),
-}
 
 
 def _base_env() -> dict:
@@ -146,6 +145,21 @@ def _run(cmd, log: Log, env=None, cwd=None, check=True) -> int:
     return proc.returncode
 
 
+def _wineserver(args: list[str], timeout: float | None = None) -> None:
+    ws = _proton_dir() / "files/bin/wineserver"
+    if not ws.is_file():
+        return
+    try:
+        subprocess.run(
+            [str(ws), *args],
+            env={**_base_env(), "WINEPREFIX": str(PFX)},
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def stop(force: bool = False) -> None:
     _cancel.set()
     proc = _current
@@ -154,10 +168,7 @@ def stop(force: bool = False) -> None:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL if force else signal.SIGTERM)
         except ProcessLookupError:
             pass
-    wineserver = _proton_dir() / "files/bin/wineserver"
-    if wineserver.is_file():
-        subprocess.run([str(wineserver), "-k"], env={**_base_env(), "WINEPREFIX": str(PFX)},
-                       capture_output=True)
+    _wineserver(["-k"])
 
 
 def use_config(cfg: Config) -> None:
@@ -203,24 +214,14 @@ def proton_run(args, cfg: Config, log: Log, **kw) -> int:
     return _run([proton_bin(), "run", *args], log, env=_env(cfg), **kw)
 
 
-def detect_package_manager() -> str | None:
-    return next((name for name in PACKAGE_MANAGERS if shutil.which(name)), None)
-
-
-def install_command(pkgs: list[str]) -> str | None:
-    pm = detect_package_manager()
-    if pm is None:
-        return None
-    prefix = [] if os.geteuid() == 0 else ["sudo"]
-    return " ".join([*prefix, *PACKAGE_MANAGERS[pm], *pkgs])
-
-
-def missing_packages(cfg: Config) -> list[str]:
+def missing_packages(cfg: Config, include_optional: bool = True) -> list[str]:
     miss = []
     if not shutil.which("protontricks"):
         miss.append("protontricks")
     if not is_shim_built() and not shutil.which("gcc"):
         miss.append("gcc")
+    if include_optional and cfg.gamemode_install and not gamemode.package_installed():
+        miss.append("gamemode")
     return miss
 
 
@@ -236,8 +237,8 @@ def wait_for_packages(cfg: Config, log: Log, on_missing: Callable[[list[str], st
             return
         if missing != shown:
             shown = missing
-            command = install_command(missing) or ""
-            on_missing(missing, command, detect_package_manager() or "")
+            command = packages.install_command(missing) or ""
+            on_missing(missing, command, packages.detect_package_manager() or "")
             log(t("gui.waiting_packages", pkgs=", ".join(missing)))
             if command:
                 log("$ " + command)
@@ -314,22 +315,19 @@ def _sha256(path: Path) -> str:
 
 
 def _flush_registry() -> None:
-    ws = _proton_dir() / "files/bin/wineserver"
-    if not ws.is_file():
-        return
-    try:
-        subprocess.run([str(ws), "-w"], env={**_base_env(), "WINEPREFIX": str(PFX)},
-                       capture_output=True, timeout=30)
-    except subprocess.TimeoutExpired:
-        pass
+    _wineserver(["-w"], timeout=30)
 
 
-def _wait(cond: Callable[[], bool], seconds: int = 10) -> bool:
-    for _ in range(seconds):
-        if cond():
-            return True
-        time.sleep(1)
-    return cond()
+def _wait(cond: Callable[[], bool], seconds: float = 10.0, step: float = 1.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while not cond():
+        if _cancel.is_set():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return cond()
+        _cancel.wait(min(step, remaining))
+    return True
 
 
 def is_powershell_installed() -> bool:
@@ -458,9 +456,66 @@ class Step:
     optional: bool = False
 
 
+@dataclass(frozen=True)
+class Requirement:
+    title: str
+    command: str
+    done: Callable[[], bool]
+
+
+def requirements(cfg: Config) -> list[Requirement]:
+    items: list[Requirement] = []
+    if cfg.profile:
+        items.append(Requirement(
+            t("req.profile_swappiness"),
+            perf.SWAPPINESS_COMMAND,
+            lambda: perf.vm_swappiness() == perf.SWAPPINESS_TARGET,
+        ))
+    if cfg.gamemode_install and not gamemode.group_member():
+        commands = []
+        if not gamemode.group_exists():
+            commands.append("sudo groupadd -r gamemode")
+        commands.append('sudo usermod -aG gamemode "$USER"')
+        items.append(Requirement(
+            t("req.gamemode_group"),
+            "\n".join(commands),
+            gamemode.group_member,
+        ))
+    if cfg.gamemode_install and shutil.which("systemctl") \
+            and not gamemode.service_active():
+        items.append(Requirement(
+            t("req.gamemode_service"),
+            gamemode.service_command(),
+            gamemode.service_active,
+        ))
+    return items
+
+
+def wait_for_requirements(cfg: Config, log: Log,
+                          on_requirements: Callable[[list[str]], None],
+                          poll: float = 2.0) -> None:
+    shown: list[tuple[str, str]] = []
+    while True:
+        pending = [req for req in requirements(cfg) if not req.done()]
+        if not pending:
+            if shown:
+                on_requirements([])
+                log(t("gui.requirements_ok"))
+            return
+        current = [(req.title, req.command) for req in pending]
+        if current != shown:
+            shown = current
+            on_requirements([req.command for req in pending])
+            for req in pending:
+                log(t("gui.waiting_requirement", title=req.title, cmd=req.command))
+        if _cancel.wait(poll):
+            on_requirements([])
+            raise SetupError(t("err.cancelled"))
+
+
 def steps(cfg: Config) -> list[Step]:
     use_config(cfg)
-    return [
+    items = [
         Step(t("step.proton"), is_proton_patched, create_patched_proton),
         Step(t("step.compat"), is_compat_tool_set, set_compat_tool),
         Step(t("step.powershell"), is_powershell_installed, install_powershell),
@@ -469,6 +524,13 @@ def steps(cfg: Config) -> list[Step]:
         Step(t("step.emoji"), is_emoji_installed, install_emoji, optional=True),
         Step(t("step.ru_fix"), is_shim_built, build_shim),
     ]
+    if cfg.profile:
+        items.append(Step(t("step.profile"), perf.profile_ready,
+                          perf.install_profile, optional=True))
+    if cfg.gamemode_install:
+        items.append(Step(t("step.gamemode"), gamemode.is_configured,
+                          gamemode.install, optional=True))
+    return items
 
 
 def required_done(cfg: Config) -> bool:
@@ -476,21 +538,24 @@ def required_done(cfg: Config) -> bool:
 
 
 def is_installed(cfg: Config) -> bool:
-    return not missing_packages(cfg) and required_done(cfg)
+    return not missing_packages(cfg, include_optional=False) and required_done(cfg)
 
 
 def install(cfg: Config, log: Log,
             on_step: Callable[[int, str], None] | None = None,
-            on_missing: Callable[[list[str], str, str], None] | None = None) -> None:
+            on_missing: Callable[[list[str], str, str], None] | None = None,
+            on_requirements: Callable[[list[str]], None] | None = None) -> None:
     use_config(cfg)
     on_step = on_step or (lambda i, state: None)
     on_missing = on_missing or (lambda pkgs, command, manager: None)
+    on_requirements = on_requirements or (lambda commands: None)
     _cancel.clear()
     if not GTA_DIR.is_dir():
         raise SetupError(t("err.gta_missing"))
     if not PFX.is_dir():
         raise SetupError(t("err.no_prefix"))
     wait_for_packages(cfg, log, on_missing)
+    wait_for_requirements(cfg, log, on_requirements)
     for i, st in enumerate(steps(cfg)):
         if _cancel.is_set():
             raise SetupError(t("err.cancelled"))
@@ -502,9 +567,11 @@ def install(cfg: Config, log: Log,
         log(t("gui.step_run", title=st.title))
         try:
             st.run(cfg, log)
-        except SetupError as e:
+        except (SetupError, gamemode.GamemodeError, perf.PerfError, OSError) as e:
             if not st.optional:
                 on_step(i, "error")
+                if not isinstance(e, SetupError):
+                    raise SetupError(str(e))
                 raise
             on_step(i, "warn")
             log(t("gui.step_warn", title=st.title, err=e))
@@ -514,13 +581,7 @@ def install(cfg: Config, log: Log,
 
 
 def open_logs_dir() -> None:
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        subprocess.Popen(["xdg-open", str(LOGS_DIR)], env=_base_env(),
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
-    except FileNotFoundError:
-        raise SetupError(t("err.cmd_not_found", cmd="xdg-open"))
+    open_dir(LOGS_DIR)
 
 
 DIAG_SKIP = (
@@ -531,30 +592,26 @@ DIAG_SKIP = (
 
 
 def _inspect_proc(pid: int) -> tuple[str, str | None, bool] | None:
-    base = Path("/proc") / str(pid)
+    cmd = procs.cmdline(pid)
+    if cmd is None:
+        return None
+    env = procs.environ(pid)
+    if env.get("WINEPREFIX") != str(PFX):
+        return None
     try:
-        cmd = (base / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
-        env = (base / "environ").read_bytes().split(b"\0")
-        maps = (base / "maps").read_text(errors="ignore")
+        maps = (Path("/proc") / str(pid) / "maps").read_text(errors="ignore")
     except OSError:
         return None
-    if not any(e.startswith(b"WINEPREFIX=" + str(PFX).encode()) for e in env):
-        return None
     low = cmd.lower()
-    if not cmd or "--type=" in low or any(k in low for k in DIAG_SKIP):
+    if "--type=" in low or any(k in low for k in DIAG_SKIP):
         return None
-    lc = next((e[7:].decode(errors="replace") for e in env if e.startswith(b"LC_ALL=")), None)
-    return cmd, lc, SHIM_SO.name in maps
+    return cmd, env.get("LC_ALL"), SHIM_SO.name in maps
 
 
 def _watch_shim(log: Log, stop_evt: threading.Event) -> None:
     seen: set[int] = set()
     while not stop_evt.wait(3):
-        try:
-            pids = [int(e.name) for e in Path("/proc").iterdir() if e.name.isdigit()]
-        except OSError:
-            continue
-        for pid in pids:
+        for pid in procs.iter_pids():
             if pid in seen:
                 continue
             info = _inspect_proc(pid)
@@ -573,15 +630,6 @@ def launcher_running() -> bool:
     except FileNotFoundError:
         return False
     return r.returncode == 0
-
-
-def _wait_until(cond: Callable[[], bool], seconds: float, step: float = 1.0) -> bool:
-    deadline = time.monotonic() + seconds
-    while not cond():
-        if _cancel.is_set() or time.monotonic() >= deadline:
-            return False
-        _cancel.wait(step)
-    return True
 
 
 def _update_signature(path: Path) -> str:
@@ -610,13 +658,14 @@ def apply_pending_update(cfg: Config, log: Log) -> bool:
         return False
     log(t("log.update_found", name=upd.name))
     kill_launcher()
-    _wait_until(lambda: not launcher_running(), 10)
+    _wait(lambda: not launcher_running(), 10)
     code = _run(["protontricks-launch", "--appid", str(APP_ID), upd, *UPDATE_ARGS], log,
                 env=_env(cfg), check=False)
-    STATE.mkdir(parents=True, exist_ok=True)
-    UPDATE_STATE.write_text(_update_signature(upd))
     log(t("log.update_exit", code=code))
-    if _wait_until(launcher_running, UPDATE_WAIT):
+    if code == 0:
+        STATE.mkdir(parents=True, exist_ok=True)
+        UPDATE_STATE.write_text(_update_signature(upd))
+    if _wait(launcher_running, UPDATE_WAIT):
         log(t("log.update_started"))
         return True
     log(t("log.update_not_started"))
@@ -804,6 +853,8 @@ def prepare_russia_online(log: Log) -> None:
     for ro in _ro_candidates():
         if not ro.is_dir() or not RO_HASHMAP.is_file():
             continue
+        if not _ro_game_base_complete(ro):
+            continue
         log(t("log.ro_prepare", path=ro))
         try:
             _prepare_ro_dir(ro, log)
@@ -811,6 +862,141 @@ def prepare_russia_online(log: Log) -> None:
             log(t("log.ro_error", err=e))
             continue
         log(t("log.ro_ready"))
+
+
+def _ro_watch_signature() -> tuple[int, int] | None:
+    try:
+        stat = RO_HASHMAP.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+def _ro_game_base_complete(ro: Path) -> bool:
+    try:
+        resources = json.loads(RO_HASHMAP.read_text(encoding="utf-8"))["resources"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    for path in resources:
+        rel = str(path).replace("\\", "/").lstrip("/")
+        if not rel or ".." in rel.split("/"):
+            continue
+        digest = hashlib.sha256((RO_HASH_PREFIX + rel.lower()).encode()).hexdigest()[:32]
+        if not (ro / digest).is_file():
+            return False
+    return True
+
+
+def _ro_watch_ready() -> bool:
+    return any(ro.is_dir() and _ro_game_base_complete(ro) for ro in _ro_candidates())
+
+
+def _ro_base_ready() -> bool:
+    return any(
+        (ro / "GTA5.exe").is_file() and (ro / "x64j.rpf").is_file()
+        for ro in _ro_candidates()
+        if ro.is_dir()
+    )
+
+
+def game_running() -> bool:
+    try:
+        result = subprocess.run(["pgrep", "-f", r"GTA5\.exe"],
+                                capture_output=True, env=_base_env())
+    except FileNotFoundError:
+        return False
+    return result.returncode == 0
+
+
+def watch_russia_online() -> None:
+    """Prepare RO while the launcher is already open.
+
+    This covers the first download: the launcher writes the game-base files
+    into Russia Online after Majestic Linux has already started, so a one-shot
+    preparation at app startup would otherwise miss it.
+    """
+    STATE.mkdir(parents=True, exist_ok=True)
+    try:
+        lock = RO_WATCH_LOCK.open("w")
+    except OSError as e:
+        print(f"[ro-watch] cannot open lock: {e}", flush=True)
+        return
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("[ro-watch] another watcher is already running", flush=True)
+        lock.close()
+        return
+
+    started = time.monotonic()
+    seen_launcher = launcher_running()
+    missing_checks = 0
+    last_signature = None
+    last_attempt = 0.0
+    print("[ro-watch] started", flush=True)
+    try:
+        while time.monotonic() - started < RO_WATCH_TIMEOUT:
+            now = time.monotonic()
+            if launcher_running():
+                seen_launcher = True
+                missing_checks = 0
+            else:
+                missing_checks += 1
+                if seen_launcher and missing_checks >= 3:
+                    print("[ro-watch] launcher exited", flush=True)
+                    break
+                if not seen_launcher and now - started > 60:
+                    print("[ro-watch] launcher did not start, stopping", flush=True)
+                    break
+
+            if (RO_HASHMAP.is_file() and _ro_watch_ready()
+                    and not game_running()):
+                signature = _ro_watch_signature()
+                if (signature is not None and signature != last_signature
+                        and now - last_attempt >= 10):
+                    last_attempt = now
+                    lines: list[str] = []
+                    prepare_russia_online(lines.append)
+                    for line in lines:
+                        print(f"[ro-watch] {line}", flush=True)
+                    if _ro_base_ready():
+                        last_signature = signature
+
+            time.sleep(RO_WATCH_POLL)
+        else:
+            print("[ro-watch] timeout", flush=True)
+    finally:
+        print("[ro-watch] finished", flush=True)
+        lock.close()
+
+
+def _spawn_ro_watch(log: Log) -> None:
+    """Start a detached helper that prepares RO after a first download."""
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        out = RO_WATCH_LOG.open("ab", buffering=0)
+    except OSError as e:
+        log(t("log.ro_watch_error", err=e))
+        return
+
+    if getattr(sys, "frozen", False):
+        command = [sys.executable, "--ro-watch"]
+    else:
+        app = Path(__file__).resolve().parents[1] / "app" / "app.py"
+        command = [sys.executable, str(app), "--ro-watch"]
+
+    try:
+        subprocess.Popen(
+            command, env=_base_env(), stdin=subprocess.DEVNULL,
+            stdout=out, stderr=subprocess.STDOUT,
+            start_new_session=True, close_fds=True,
+        )
+    except OSError as e:
+        log(t("log.ro_watch_error", err=e))
+    else:
+        log(t("log.ro_watch"))
+    finally:
+        out.close()
 
 
 def _launcher_cmd(cfg: Config) -> tuple[Path, list]:
@@ -846,7 +1032,7 @@ def _run_watched(cfg: Config, log: Log, updated: bool) -> int:
     try:
         while True:
             if updated:
-                _wait_until(lambda: not launcher_running(), float("inf"), 2.0)
+                _wait(lambda: not launcher_running(), float("inf"), 2.0)
             else:
                 exe, cmd = _launcher_cmd(cfg)
                 code = _run(cmd, log, env=_env(cfg, preload=True), cwd=exe.parent, check=False)
@@ -894,6 +1080,7 @@ def launch(cfg: Config, log: Log, detach_out=None) -> int | None:
     _link_steam_drive(log)
     prepare_russia_online(log)
     updated = apply_pending_update(cfg, log)
+    _spawn_ro_watch(log)
     if detach_out is None:
         return _run_watched(cfg, log, updated)
     if updated:

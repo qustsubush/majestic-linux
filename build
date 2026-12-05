@@ -7,8 +7,8 @@ VENV="$ROOT/.venv"
 if [ ! -x "$VENV/bin/python" ]; then
   "${PYTHON:-python3}" -m venv "$VENV"
 fi
-"$VENV/bin/python" -m pip install --quiet --upgrade pip
-"$VENV/bin/python" -m pip install --quiet -r "$ROOT/src/requirements.txt" pyinstaller
+"$VENV/bin/python" -m pip install --upgrade pip
+"$VENV/bin/python" -m pip install -r "$ROOT/src/requirements.txt" pyinstaller
 
 "$VENV/bin/python" -m PyInstaller \
   --noconfirm --clean \
@@ -25,6 +25,8 @@ fi
   --hidden-import backend.steam \
   --hidden-import backend.logs \
   --hidden-import backend.debug \
+  --hidden-import backend.perf \
+  --hidden-import backend.gamemode \
   --hidden-import i18n \
   --hidden-import PySide6.QtSvg \
   "$ROOT/src/app/app.py"
