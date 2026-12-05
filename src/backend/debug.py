@@ -31,6 +31,11 @@ SHADER_CACHE_ENV = {
     "__GL_SHADER_DISK_CACHE_SIZE": "10737418240",
 }
 SYNC_ENV = {"ntsync": "WINENTSYNC", "fsync": "WINEFSYNC", "esync": "WINEESYNC"}
+# Prefer the user wrapper by absolute path: the GUI may be started from a
+# desktop session whose PATH does not contain ~/.local/bin, so
+# shutil.which("gamemoderun") would pick /usr/bin/gamemoderun and preload
+# libgamemodeauto.so.0 into the whole Wine tree (32-bit loader noise).
+GAMEMODE_WRAPPER = Path.home() / ".local/bin/gamemoderun"
 MERGE_SEPARATORS = {"WINEDLLOVERRIDES": ";", "WINEDEBUG": ","}
 ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -143,10 +148,15 @@ def resolve(values: dict, extra: str = "") -> Resolved:
         env.update(SHADER_CACHE_ENV)
 
     if values.get("gamemode"):
-        if shutil.which("gamemoderun"):
-            out.wrappers.append("gamemoderun")
+        wrapper = GAMEMODE_WRAPPER
+        if wrapper.is_file() and os.access(wrapper, os.X_OK):
+            out.wrappers.append(str(wrapper))
         else:
-            out.notes.append("gamemoderun was not found in PATH, gamemode is skipped")
+            found = shutil.which("gamemoderun")
+            if found:
+                out.wrappers.append(found)
+            else:
+                out.notes.append("gamemoderun was not found in PATH, gamemode is skipped")
 
     for raw in extra.splitlines():
         line = raw.strip()

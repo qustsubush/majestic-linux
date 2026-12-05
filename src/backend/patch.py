@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import errno
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -38,6 +40,12 @@ UPDATE_STATE = STATE / "applied_update.txt"
 
 STEAM_BAT = PFX / "drive_c/majestic/steam-run.bat"
 OLD_STEAM_BAT = PFX / "drive_c/steam-run.bat"
+LAUNCHER_DATA = PFX / "drive_c/users/steamuser/AppData/Roaming/majestic-launcher"
+RO_DIR = PFX / "drive_c/Games/MAJESTIC_GTA/Russia Online"
+RO_CONFIG = LAUNCHER_DATA / "Multiplayer/majestic.json"
+RO_HASHMAP = LAUNCHER_DATA / "hashMap_v3_GAME_RO.json"
+RO_BACKUP = LAUNCHER_DATA / "Multiplayer/backup/GTA5.exe"
+RO_HASH_PREFIX = "ro-game-v1:"
 EMOJI_TTF = PFX / "drive_c/windows/Fonts/seguiemj.ttf"
 EMOJI_FAMILY = "Segoe UI Emoji"
 WINETRICKS_LOG = PFX / "winetricks.log"
@@ -625,6 +633,186 @@ def _link_steam_drive(log: Log) -> None:
         log(t("gui.drive_s_fail", err=e))
 
 
+def _add_ro_base(src: Path, dst: Path) -> tuple[int, int, int]:
+    """Populate the Russia Online folder with the base GTA V files.
+
+    Hardlinks are used so the 121 GB Steam install is not duplicated. If the
+    prefix lives on another filesystem, fall back to symlinks.
+    """
+    linked = symlinked = skipped = 0
+    dst_resolved = dst.resolve()
+    for root, _dirs, files in os.walk(src):
+        rel = Path(root).relative_to(src)
+        target_root = dst / rel
+        try:
+            target_root.resolve().relative_to(dst_resolved)
+        except (OSError, ValueError):
+            continue
+        target_root.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            source = Path(root) / name
+            target = target_root / name
+            if target.exists() or target.is_symlink():
+                skipped += 1
+                continue
+            try:
+                os.link(source, target)
+                linked += 1
+            except OSError as e:
+                if e.errno != errno.EXDEV:
+                    raise
+                target.symlink_to(source)
+                symlinked += 1
+    return linked, symlinked, skipped
+
+
+def _install_ro_exe(ro: Path, backup: Path, log: Log) -> None:
+    """Use the launcher backup GTA5.exe for the standalone RO install."""
+    dst = ro / "GTA5.exe"
+    try:
+        backup_size = backup.stat().st_size
+    except OSError:
+        log(t("log.ro_backup_missing", path=backup))
+        return
+    try:
+        same_size = dst.stat().st_size == backup_size
+    except OSError:
+        same_size = False
+    if same_size:
+        return
+    try:
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        shutil.copy2(backup, dst)
+    except OSError as e:
+        log(t("log.ro_exe_error", err=e))
+        return
+    log(t("log.ro_exe"))
+
+
+def _apply_ro_overrides(ro: Path, hashmap: Path, log: Log) -> tuple[int, int, int]:
+    """Materialize the RO game-base files under their real GTA V paths."""
+    try:
+        resources = json.loads(hashmap.read_text(encoding="utf-8"))["resources"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        log(t("log.ro_hashmap_error", err=e))
+        return 0, 0, 0
+
+    applied = missing = errors = 0
+    ro_resolved = ro.resolve()
+    for path in resources:
+        rel = str(path).replace("\\", "/").lstrip("/")
+        if not rel or ".." in rel.split("/"):
+            continue
+        digest = hashlib.sha256((RO_HASH_PREFIX + rel.lower()).encode()).hexdigest()[:32]
+        source = ro / digest
+        if not source.is_file():
+            missing += 1
+            continue
+        target = ro.joinpath(*rel.split("/"))
+        try:
+            target.resolve().relative_to(ro_resolved)
+        except (OSError, ValueError):
+            errors += 1
+            continue
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            os.link(source, target)
+            applied += 1
+        except OSError as e:
+            if e.errno == errno.EXDEV:
+                try:
+                    shutil.copy2(source, target)
+                    applied += 1
+                    continue
+                except OSError:
+                    pass
+            errors += 1
+    return applied, missing, errors
+
+
+def _windows_to_prefix(value: str) -> Path | None:
+    """Map a Wine/Windows path such as C:\\Games\\... to its prefix path."""
+    value = value.replace("\\", "/")
+    match = re.fullmatch(r"([A-Za-z]):/(.*)", value)
+    if match is None:
+        return None
+    drive, rest = match.group(1).lower(), match.group(2)
+    if drive == "c":
+        root = PFX / "drive_c"
+    else:
+        link = PFX / "dosdevices" / f"{drive}:"
+        try:
+            root = link.resolve(strict=True)
+        except OSError:
+            return None
+    return root.joinpath(*rest.split("/"))
+
+
+def _ro_candidates() -> list[Path]:
+    """Find the actual Russia Online folder used by the launcher."""
+    paths = [RO_DIR]
+    try:
+        config = json.loads(RO_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        config = {}
+    gtapath = config.get("gtapath") if isinstance(config, dict) else None
+    if isinstance(gtapath, str) and gtapath:
+        path = _windows_to_prefix(gtapath)
+        if path is not None and path.name.lower() == "russia online":
+            paths.append(path)
+    seen: set[str] = set()
+    unique = []
+    for path in paths:
+        key = os.path.normpath(str(path))
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
+
+
+def _prepare_ro_dir(ro: Path, log: Log) -> None:
+    try:
+        if ro.resolve() == GTA_DIR.resolve():
+            log(t("log.ro_same_dir"))
+            return
+    except OSError:
+        pass
+    if (GTA_DIR / "GTA5.exe").is_file():
+        linked, symlinked, skipped = _add_ro_base(GTA_DIR, ro)
+        if linked or symlinked:
+            log(t("log.ro_base", linked=linked, symlinked=symlinked, skipped=skipped))
+    else:
+        log(t("log.ro_gta_missing", path=GTA_DIR))
+    _install_ro_exe(ro, RO_BACKUP, log)
+    applied, missing, errors = _apply_ro_overrides(ro, RO_HASHMAP, log)
+    log(t("log.ro_overrides", count=applied))
+    if missing:
+        log(t("log.ro_override_missing", count=missing))
+    if errors:
+        log(t("log.ro_override_error", count=errors))
+
+
+def prepare_russia_online(log: Log) -> None:
+    """Make the Russia Online folder a runnable GTA V install.
+
+    The launcher downloads only the RO game-base files there; the actual base
+    game must be present for the patcher to start and inject GTA5.exe.
+    """
+    for ro in _ro_candidates():
+        if not ro.is_dir() or not RO_HASHMAP.is_file():
+            continue
+        log(t("log.ro_prepare", path=ro))
+        try:
+            _prepare_ro_dir(ro, log)
+        except OSError as e:
+            log(t("log.ro_error", err=e))
+            continue
+        log(t("log.ro_ready"))
+
+
 def _launcher_cmd(cfg: Config) -> tuple[Path, list]:
     exe = find_launcher()
     if exe is None:
@@ -704,6 +892,7 @@ def launch(cfg: Config, log: Log, detach_out=None) -> int | None:
     STATE.mkdir(parents=True, exist_ok=True)
     _log_debug_setup(cfg, log)
     _link_steam_drive(log)
+    prepare_russia_online(log)
     updated = apply_pending_update(cfg, log)
     if detach_out is None:
         return _run_watched(cfg, log, updated)
